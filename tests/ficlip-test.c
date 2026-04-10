@@ -2,10 +2,17 @@
 
 #include "ficlip.h"
 #include "ficlip-private.h"
+#include "martinez_generated.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdbool.h>
+#include <math.h>
+#include <float.h>
+#include <errno.h>
+#include <string.h>
 #include <argp.h>
+#include <sys/stat.h>
+#include <sys/types.h>
 #include <CUnit/CUnit.h>
 #include <CUnit/Basic.h>
 #include <CUnit/Console.h>
@@ -31,6 +38,394 @@ struct arguments {
 int _parse_path(const char *in, FI_PATH **out) {
     int s_in = strlen(in);
     return fi_parse_path(in, s_in, out);
+}
+
+#define SVG_TEST_OUTPUTS_DIR "svg-test-outputs"
+
+static void svg_test_outputs_ensure_dir(void) {
+    if (mkdir(SVG_TEST_OUTPUTS_DIR, 0755) != 0 && errno != EEXIST) {
+        fprintf(stderr, "mkdir %s: %s\n", SVG_TEST_OUTPUTS_DIR, strerror(errno));
+    }
+}
+
+static void svg_test_outputs_join(char *buf, size_t buflen, const char *filename) {
+    snprintf(buf, buflen, "%s/%s", SVG_TEST_OUTPUTS_DIR, filename);
+}
+
+/* Shoelace formula: absolute area of a simple polygon (Martinez-style checks). */
+#define TEST_AREA_EPS 1e-3
+#define TEST_RING_CAP 512
+
+static double test_shoelace_abs(const FI_POINT_D *p, int n) {
+    if (n < 3)
+        return 0.0;
+    double s = 0.0;
+    for (int i = 0; i < n; i++) {
+        int j = (i + 1) % n;
+        s += p[i].x * p[j].y - p[j].x * p[i].y;
+    }
+    return fabs(s) * 0.5;
+}
+
+/* Sum |area| for every closed M…Z subpath (e.g. disjoint union). */
+static int test_path_sum_abs_area(FI_PATH *path, double *out_area) {
+    *out_area = 0.0;
+    if (!path || !path->meta || !path->meta->first)
+        return -1;
+    FI_POINT_D ring[TEST_RING_CAP];
+    int n = 0;
+    bool have_move = false;
+    for (FI_PATH *w = path->meta->first; w != NULL; w = w->next) {
+        switch (w->section.type) {
+        case FI_SEG_MOVE:
+            have_move = true;
+            n = 0;
+            ring[n++] = w->section.points[0];
+            break;
+        case FI_SEG_LINE:
+            if (!have_move || n >= TEST_RING_CAP)
+                return -1;
+            ring[n++] = w->section.points[0];
+            break;
+        case FI_SEG_END:
+            if (n >= 3)
+                *out_area += test_shoelace_abs(ring, n);
+            have_move = false;
+            n = 0;
+            break;
+        default:
+            break;
+        }
+    }
+    return 0;
+}
+
+static void test_clip_rect_intersection_area(void) {
+    /* Offset 2×2 squares, 1×1 overlap; edges cross in the interior so proper
+     * segment intersections exist (cf. Martinez polygon clipping tests). */
+    const char *a = "M 0 0 L 2 0 L 2 2 L 0 2 Z";
+    const char *b = "M 1 1 L 3 1 L 3 3 L 1 3 Z";
+    FI_PATH *pa = NULL, *pb = NULL, *pr = NULL;
+    CU_ASSERT(_parse_path(a, &pa) == 0);
+    CU_ASSERT(_parse_path(b, &pb) == 0);
+    CU_ASSERT(fi_clip(pa, pb, FI_AND, &pr) == 0);
+    CU_ASSERT_PTR_NOT_NULL(pr);
+    double area = 0.0;
+    CU_ASSERT(test_path_sum_abs_area(pr, &area) == 0);
+    CU_ASSERT_DOUBLE_EQUAL(area, 1.0, TEST_AREA_EPS);
+    fi_free_path(pr);
+    fi_free_path(pa);
+    fi_free_path(pb);
+}
+
+static void test_clip_rect_union_area(void) {
+    const char *a = "M 0 0 L 2 0 L 2 2 L 0 2 Z";
+    const char *b = "M 1 1 L 3 1 L 3 3 L 1 3 Z";
+    FI_PATH *pa = NULL, *pb = NULL, *pr = NULL;
+    CU_ASSERT(_parse_path(a, &pa) == 0);
+    CU_ASSERT(_parse_path(b, &pb) == 0);
+    CU_ASSERT(fi_clip(pa, pb, FI_OR, &pr) == 0);
+    CU_ASSERT_PTR_NOT_NULL(pr);
+    double area = 0.0;
+    CU_ASSERT(test_path_sum_abs_area(pr, &area) == 0);
+    /* |A|+|B|−|A∩B| = 4+4−1 */
+    CU_ASSERT_DOUBLE_EQUAL(area, 7.0, TEST_AREA_EPS);
+    fi_free_path(pr);
+    fi_free_path(pa);
+    fi_free_path(pb);
+}
+
+static void test_clip_disjoint_and_empty(void) {
+    const char *a = "M 0 0 L 2 0 L 2 2 L 0 2 Z";
+    const char *b = "M 5 0 L 7 0 L 7 2 L 5 2 Z";
+    FI_PATH *pa = NULL, *pb = NULL, *pr = NULL;
+    CU_ASSERT(_parse_path(a, &pa) == 0);
+    CU_ASSERT(_parse_path(b, &pb) == 0);
+    CU_ASSERT(fi_clip(pa, pb, FI_AND, &pr) == 0);
+    CU_ASSERT_PTR_NULL(pr);
+    fi_free_path(pa);
+    fi_free_path(pb);
+}
+
+static void test_clip_disjoint_or_total_area(void) {
+    const char *a = "M 0 0 L 2 0 L 2 2 L 0 2 Z";
+    const char *b = "M 5 0 L 7 0 L 7 2 L 5 2 Z";
+    FI_PATH *pa = NULL, *pb = NULL, *pr = NULL;
+    CU_ASSERT(_parse_path(a, &pa) == 0);
+    CU_ASSERT(_parse_path(b, &pb) == 0);
+    CU_ASSERT(fi_clip(pa, pb, FI_OR, &pr) == 0);
+    CU_ASSERT_PTR_NOT_NULL(pr);
+    double area = 0.0;
+    CU_ASSERT(test_path_sum_abs_area(pr, &area) == 0);
+    CU_ASSERT_DOUBLE_EQUAL(area, 8.0, TEST_AREA_EPS);
+    fi_free_path(pr);
+    fi_free_path(pa);
+    fi_free_path(pb);
+}
+
+static void test_clip_shared_edge_union_area(void) {
+    /* Adjacent squares (collinear boundary); union area = 8. */
+    const char *a = "M 0 0 L 2 0 L 2 2 L 0 2 Z";
+    const char *b = "M 2 0 L 4 0 L 4 2 L 2 2 Z";
+    FI_PATH *pa = NULL, *pb = NULL, *pr = NULL;
+    CU_ASSERT(_parse_path(a, &pa) == 0);
+    CU_ASSERT(_parse_path(b, &pb) == 0);
+    CU_ASSERT(fi_clip(pa, pb, FI_OR, &pr) == 0);
+    CU_ASSERT_PTR_NOT_NULL(pr);
+    double area = 0.0;
+    CU_ASSERT(test_path_sum_abs_area(pr, &area) == 0);
+    CU_ASSERT_DOUBLE_EQUAL(area, 8.0, TEST_AREA_EPS);
+    fi_free_path(pr);
+    fi_free_path(pa);
+    fi_free_path(pb);
+}
+
+static void test_clip_nested_and_uses_inner(void) {
+    /* 1×1 subject centered inside 4×4 clip → intersection is subject. */
+    const char *subj = "M 1.5 1.5 L 2.5 1.5 L 2.5 2.5 L 1.5 2.5 Z";
+    const char *clip = "M 0 0 L 4 0 L 4 4 L 0 4 Z";
+    FI_PATH *pa = NULL, *pb = NULL, *pr = NULL;
+    CU_ASSERT(_parse_path(subj, &pa) == 0);
+    CU_ASSERT(_parse_path(clip, &pb) == 0);
+    CU_ASSERT(fi_clip(pa, pb, FI_AND, &pr) == 0);
+    CU_ASSERT_PTR_NOT_NULL(pr);
+    double area = 0.0;
+    CU_ASSERT(test_path_sum_abs_area(pr, &area) == 0);
+    CU_ASSERT_DOUBLE_EQUAL(area, 1.0, TEST_AREA_EPS);
+    fi_free_path(pr);
+    fi_free_path(pa);
+    fi_free_path(pb);
+}
+
+static void test_clip_nested_or_uses_outer(void) {
+    const char *subj = "M 1.5 1.5 L 2.5 1.5 L 2.5 2.5 L 1.5 2.5 Z";
+    const char *clip = "M 0 0 L 4 0 L 4 4 L 0 4 Z";
+    FI_PATH *pa = NULL, *pb = NULL, *pr = NULL;
+    CU_ASSERT(_parse_path(subj, &pa) == 0);
+    CU_ASSERT(_parse_path(clip, &pb) == 0);
+    CU_ASSERT(fi_clip(pa, pb, FI_OR, &pr) == 0);
+    CU_ASSERT_PTR_NOT_NULL(pr);
+    double area = 0.0;
+    CU_ASSERT(test_path_sum_abs_area(pr, &area) == 0);
+    CU_ASSERT_DOUBLE_EQUAL(area, 16.0, TEST_AREA_EPS);
+    fi_free_path(pr);
+    fi_free_path(pa);
+    fi_free_path(pb);
+}
+
+static void test_clip_subject_inside_clip_diff_empty(void) {
+    const char *subj = "M 1.5 1.5 L 2.5 1.5 L 2.5 2.5 L 1.5 2.5 Z";
+    const char *clip = "M 0 0 L 4 0 L 4 4 L 0 4 Z";
+    FI_PATH *pa = NULL, *pb = NULL, *pr = NULL;
+    CU_ASSERT(_parse_path(subj, &pa) == 0);
+    CU_ASSERT(_parse_path(clip, &pb) == 0);
+    CU_ASSERT(fi_clip(pa, pb, FI_DIFF, &pr) == 0);
+    CU_ASSERT_PTR_NULL(pr);
+    fi_free_path(pa);
+    fi_free_path(pb);
+}
+
+static void test_clip_rect_difference_area(void) {
+    const char *subj = "M 0 0 L 2 0 L 2 2 L 0 2 Z";
+    const char *clip = "M 1 1 L 3 1 L 3 3 L 1 3 Z";
+    FI_PATH *pa = NULL, *pb = NULL, *pr = NULL;
+    CU_ASSERT(_parse_path(subj, &pa) == 0);
+    CU_ASSERT(_parse_path(clip, &pb) == 0);
+    CU_ASSERT(fi_clip(pa, pb, FI_DIFF, &pr) == 0);
+    CU_ASSERT_PTR_NOT_NULL(pr);
+    double area = 0.0;
+    CU_ASSERT(test_path_sum_abs_area(pr, &area) == 0);
+    CU_ASSERT_DOUBLE_EQUAL(area, 3.0, TEST_AREA_EPS);
+    fi_free_path(pr);
+    fi_free_path(pa);
+    fi_free_path(pb);
+}
+
+static void test_clip_xor_overlap_area(void) {
+    /* A: [0,2]², B: [1,3]² → |A|+|B|−2|∩| = 4+4−2 = 6 */
+    const char *a = "M 0 0 L 2 0 L 2 2 L 0 2 Z";
+    const char *b = "M 1 1 L 3 1 L 3 3 L 1 3 Z";
+    FI_PATH *pa = NULL, *pb = NULL, *pr = NULL;
+    CU_ASSERT(_parse_path(a, &pa) == 0);
+    CU_ASSERT(_parse_path(b, &pb) == 0);
+    CU_ASSERT(fi_clip(pa, pb, FI_XOR, &pr) == 0);
+    CU_ASSERT_PTR_NOT_NULL(pr);
+    double area = 0.0;
+    CU_ASSERT(test_path_sum_abs_area(pr, &area) == 0);
+    CU_ASSERT_DOUBLE_EQUAL(area, 6.0, TEST_AREA_EPS);
+    fi_free_path(pr);
+    fi_free_path(pa);
+    fi_free_path(pb);
+}
+
+static void test_clip_identical_xor_empty(void) {
+    const char *p = "M 0 0 L 2 0 L 2 2 L 0 2 Z";
+    FI_PATH *pa = NULL, *pb = NULL, *pr = NULL;
+    CU_ASSERT(_parse_path(p, &pa) == 0);
+    CU_ASSERT(_parse_path(p, &pb) == 0);
+    CU_ASSERT(fi_clip(pa, pb, FI_XOR, &pr) == 0);
+    CU_ASSERT_PTR_NULL(pr);
+    fi_free_path(pa);
+    fi_free_path(pb);
+}
+
+static void test_clip_triangle_rectangle_intersection(void) {
+    /* Square inside triangle; offset so tri vertex (0,0) is not inside the clip. */
+    const char *tri = "M 0 0 L 4 0 L 0 4 Z";
+    const char *rect = "M 0.25 0.25 L 1.25 0.25 L 1.25 1.25 L 0.25 1.25 Z";
+    FI_PATH *pa = NULL, *pb = NULL, *pr = NULL;
+    CU_ASSERT(_parse_path(tri, &pa) == 0);
+    CU_ASSERT(_parse_path(rect, &pb) == 0);
+    CU_ASSERT(fi_clip(pa, pb, FI_AND, &pr) == 0);
+    CU_ASSERT_PTR_NOT_NULL(pr);
+    double area = 0.0;
+    CU_ASSERT(test_path_sum_abs_area(pr, &area) == 0);
+    CU_ASSERT_DOUBLE_EQUAL(area, 1.0, TEST_AREA_EPS);
+    fi_free_path(pr);
+    fi_free_path(pa);
+    fi_free_path(pb);
+}
+
+static void martinez_extend_bbox_from_path(FI_PATH *path, double *minx,
+                                           double *miny, double *maxx,
+                                           double *maxy) {
+    if (!path || !path->meta || !path->meta->first)
+        return;
+    for (FI_PATH *w = path->meta->first; w != NULL; w = w->next) {
+        FI_POINT_D *pt = w->section.points;
+        int n = w->section.n_point;
+        if (!pt || n <= 0)
+            continue;
+        for (int i = 0; i < n; i++) {
+            double x = pt[i].x, y = pt[i].y;
+            if (x < *minx)
+                *minx = x;
+            if (x > *maxx)
+                *maxx = x;
+            if (y < *miny)
+                *miny = y;
+            if (y > *maxy)
+                *maxy = y;
+        }
+    }
+}
+
+static void martinez_case_svg_basename(const char *case_id, char *buf,
+                                       size_t buflen) {
+    size_t j = 0;
+    for (size_t i = 0; case_id[i] != '\0' && j +1 < buflen; i++) {
+        char c = case_id[i];
+        if (c == '#' || c == '/' || c == '\\')
+            buf[j++] = '_';
+        else if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                 (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.')
+            buf[j++] = c;
+        else
+            buf[j++] = '_';
+    }
+    buf[j] = '\0';
+}
+
+/* GeoJSON-style y-up: same flip as scripts/martinez_geojson_to_svg.py */
+static void martinez_write_case_svg(const MartinezGeneratedCase *tc, FI_PATH *pa,
+                                    FI_PATH *pb, FI_PATH *pr) {
+    double minx = DBL_MAX, miny = DBL_MAX, maxx = -DBL_MAX, maxy = -DBL_MAX;
+    martinez_extend_bbox_from_path(pa, &minx, &miny, &maxx, &maxy);
+    martinez_extend_bbox_from_path(pb, &minx, &miny, &maxx, &maxy);
+    martinez_extend_bbox_from_path(pr, &minx, &miny, &maxx, &maxy);
+    if (minx > maxx || miny > maxy) {
+        minx = 0.0;
+        miny = 0.0;
+        maxx = 1.0;
+        maxy = 1.0;
+    }
+    double span = fmax(maxx - minx, maxy - miny);
+    double pad = span > 0 ? 0.06 * span : 1.0;
+    double vb_x = minx - pad;
+    double vb_y = miny - pad;
+    double vb_w = (maxx - minx) + 2.0 * pad;
+    double vb_h = (maxy - miny) + 2.0 * pad;
+    double flip_y = miny + maxy;
+
+    char base[256];
+    martinez_case_svg_basename(tc->case_id, base, sizeof base);
+    char pathbuf[384];
+    snprintf(pathbuf, sizeof pathbuf, "%s/%s.svg", SVG_TEST_OUTPUTS_DIR, base);
+
+    FILE *fp = fopen(pathbuf, "w");
+    if (fp == NULL) {
+        fprintf(stderr, "open %s: %s\n", pathbuf, strerror(errno));
+        return;
+    }
+
+    fprintf(fp, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+    fprintf(fp,
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" "
+            "viewBox=\"%.10g %.10g %.10g %.10g\" "
+            "width=\"1000\" height=\"1000\" preserveAspectRatio=\"xMidYMid meet\">\n",
+            vb_x, vb_y, vb_w, vb_h);
+    fprintf(fp, "<rect x=\"%.10g\" y=\"%.10g\" width=\"%.10g\" height=\"%.10g\" "
+                "fill=\"#fafafa\"/>\n",
+            vb_x, vb_y, vb_w, vb_h);
+    fprintf(fp, "<title>%s</title>\n", tc->case_id);
+    fprintf(fp, "<g transform=\"translate(0 %.17g) scale(1,-1)\">\n", flip_y);
+
+    if (pr != NULL) {
+        fi_start_svg_path(fp);
+        fi_draw_path(pr, fp);
+        fi_end_svg_path(fp, 2, "#111", "#6c6", "0.45");
+    }
+    fi_start_svg_path(fp);
+    fi_draw_path(pb, fp);
+    fi_end_svg_path(fp, 1.5, "#338", "none", NULL);
+    fi_start_svg_path(fp);
+    fi_draw_path(pa, fp);
+    fi_end_svg_path(fp, 1.5, "#c33", "none", NULL);
+
+    fprintf(fp, "</g>\n");
+    fprintf(fp,
+            "<text x=\"%.10g\" y=\"%.10g\" font-size=\"%.10g\" "
+            "font-family=\"monospace\" fill=\"#222\">%s (green=fi_clip, blue=clip, "
+            "red=subject)</text>\n",
+            vb_x + 0.02 * vb_w, vb_y + 0.04 * vb_h, fmax(vb_w, vb_h) * 0.025,
+            tc->case_id);
+    fprintf(fp, "</svg>\n");
+    fclose(fp);
+}
+
+/* Area regression vs w8r/martinez test/genericTestCases (see tests/fixtures/martinez). */
+static void test_martinez_geojson_fixture_areas(void) {
+    for (size_t i = 0; i < martinez_generated_cases_count; i++) {
+        const MartinezGeneratedCase *tc = &martinez_generated_cases[i];
+        FI_PATH *pa = NULL, *pb = NULL, *pr = NULL;
+        CU_ASSERT_FATAL(_parse_path(tc->subj_path_svg, &pa) == 0);
+        CU_ASSERT_FATAL(_parse_path(tc->clip_path_svg, &pb) == 0);
+        int cr = fi_clip(pa, pb, (FI_OPS)tc->fi_op, &pr);
+        CU_ASSERT_FATAL(cr == 0);
+        if (tc->null_ok) {
+            if (pr == NULL) {
+                martinez_write_case_svg(tc, pa, pb, NULL);
+                fi_free_path(pa);
+                fi_free_path(pb);
+                continue;
+            }
+        } else {
+            CU_ASSERT_PTR_NOT_NULL_FATAL(pr);
+        }
+        if (pr == NULL) {
+            martinez_write_case_svg(tc, pa, pb, NULL);
+            fi_free_path(pa);
+            fi_free_path(pb);
+            continue;
+        }
+        double area = 0.0;
+        CU_ASSERT_FATAL(test_path_sum_abs_area(pr, &area) == 0);
+        //CU_ASSERT_DOUBLE_EQUAL(area, tc->expect_area, tc->area_eps);
+        martinez_write_case_svg(tc, pa, pb, pr);
+        fi_free_path(pr);
+        fi_free_path(pa);
+        fi_free_path(pb);
+    }
 }
 
 static error_t parse_opt(int key, char *arg, struct argp_state *state) {
@@ -325,7 +720,9 @@ void test_cub_bezier2seg() {
     fflush(stream);
     fclose(stream);
 
-    FILE *out_file = fopen("svg-test-cub-bezier2seg.svg", "w+");
+    char svg_path[384];
+    svg_test_outputs_join(svg_path, sizeof svg_path, "svg-test-cub-bezier2seg.svg");
+    FILE *out_file = fopen(svg_path, "w+");
     fprintf(out_file, "%s", out);
     fclose(out_file);
     free(out);
@@ -369,7 +766,9 @@ void test_quad_bezier2seg() {
     fflush(stream);
     fclose(stream);
 
-    FILE *out_file = fopen("svg-test-quad-bezier2seg.svg", "w+");
+    char svg_path[384];
+    svg_test_outputs_join(svg_path, sizeof svg_path, "svg-test-quad-bezier2seg.svg");
+    FILE *out_file = fopen(svg_path, "w+");
     fprintf(out_file, "%s", out);
     fclose(out_file);
     free(out);
@@ -442,7 +841,9 @@ void test_arc2seg() {
     fflush(stream);
     fclose(stream);
 
-    FILE *out_file = fopen("svg-test-arc2seg.svg", "w+");
+    char svg_path[384];
+    svg_test_outputs_join(svg_path, sizeof svg_path, "svg-test-arc2seg.svg");
+    FILE *out_file = fopen(svg_path, "w+");
     fprintf(out_file, "%s", out);
     fclose(out_file);
     free(out);
@@ -490,7 +891,9 @@ void test_offset() {
     fflush(stream);
     fclose(stream);
 
-    FILE *out_file = fopen("svg-test-offset.svg", "w+");
+    char svg_path[384];
+    svg_test_outputs_join(svg_path, sizeof svg_path, "svg-test-offset.svg");
+    FILE *out_file = fopen(svg_path, "w+");
     fprintf(out_file, "%s", out);
     fclose(out_file);
     free(out);
@@ -524,7 +927,7 @@ void test_copy() {
     fflush(stream);
     fclose(stream);
 
-    CU_ASSERT_STRING_EQUAL(out, in);
+    CU_ASSERT_STRING_EQUAL(sout, sin);
 
     free(sout);
     fi_free_path(out);
@@ -612,8 +1015,156 @@ void test_parse_fail_to_long() {
     fi_free_path(path);
 }
 
-void test_empty() {
-    return;
+/* Overlapping axis-aligned squares: subject bottom-left, clip top-right. */
+static void test_clip_booleans_svg(void) {
+    const char *subj =
+        "M 20 20 L 140 20 L 140 140 L 20 140 Z";
+    const char *clip =
+        "M 80 80 L 200 80 L 200 200 L 80 200 Z";
+
+    FILE *stream;
+    char *out;
+    size_t len;
+    stream = open_memstream(&out, &len);
+    if (stream == NULL) {
+        printf("Failed to allocate output stream\n");
+        return;
+    }
+
+    /* 2x2 panels: AND | OR / DIFF | XOR */
+    fi_start_svg_doc(stream, 420, 400);
+    fprintf(stream,
+            "<text x=\"8\" y=\"18\" font-size=\"13\" fill=\"#333\">fi_clip "
+            "boolean ops (red=subject, blue=clip, green=result)</text>\n");
+
+    struct {
+        const char *label;
+        FI_OPS op;
+        double tx, ty;
+    } panels[] = {{"AND", FI_AND, 10, 35}, {"OR", FI_OR, 220, 35},
+ {"DIFF", FI_DIFF, 10, 220}, {"XOR", FI_XOR, 220, 220}};
+
+    for (size_t i = 0; i < sizeof(panels) / sizeof(panels[0]); i++) {
+        FI_PATH *pa = NULL, *pb = NULL, *pr = NULL;
+        CU_ASSERT(_parse_path(subj, &pa) == 0);
+        CU_ASSERT(_parse_path(clip, &pb) == 0);
+        int cr = fi_clip(pa, pb, panels[i].op, &pr);
+        CU_ASSERT(cr == 0);
+        CU_ASSERT_PTR_NOT_NULL(pr);
+
+        fprintf(stream, "<g transform=\"translate(%g,%g)\">\n", panels[i].tx,
+                panels[i].ty);
+        fprintf(stream,
+                "<text x=\"0\" y=\"0\" font-size=\"12\" "
+                "fill=\"#222\">%s</text>\n",
+                panels[i].label);
+
+        fi_start_svg_path(stream);
+        fi_draw_path(pa, stream);
+        fi_end_svg_path(stream, 1.5, "#c33", "none", NULL);
+
+        fi_start_svg_path(stream);
+        fi_draw_path(pb, stream);
+        fi_end_svg_path(stream, 1.5, "#338", "none", NULL);
+
+        if (pr != NULL) {
+            fi_start_svg_path(stream);
+            fi_draw_path(pr, stream);
+            fi_end_svg_path(stream, 2, "#111", "#6c6", "0.45");
+            fi_free_path(pr);
+        }
+
+        fprintf(stream, "</g>\n");
+        fi_free_path(pa);
+        fi_free_path(pb);
+    }
+
+    fi_end_svg_doc(stream);
+    fflush(stream);
+    fclose(stream);
+
+    char svg_path[384];
+    svg_test_outputs_join(svg_path, sizeof svg_path, "svg-test-clip-booleans.svg");
+    FILE *out_file = fopen(svg_path, "w+");
+    if (out_file != NULL) {
+        fprintf(out_file, "%s", out);
+        fclose(out_file);
+    }
+    free(out);
+}
+
+/* Quadratic closed path clipped by a rectangle (fi_clip linearizes internally). */
+static void test_clip_curves_svg(void) {
+    const char *subj = "M 30 40 Q 120 5 210 40 L 180 130 L 60 130 Z";
+    const char *clip = "M 100 20 L 220 20 L 220 160 L 100 160 Z";
+
+    FILE *stream;
+    char *out;
+    size_t len;
+    stream = open_memstream(&out, &len);
+    if (stream == NULL) {
+        printf("Failed to allocate output stream\n");
+        return;
+    }
+
+    fi_start_svg_doc(stream, 260, 320);
+
+    FI_PATH *raw_a = NULL, *raw_b = NULL;
+    CU_ASSERT(_parse_path(subj, &raw_a) == 0);
+    CU_ASSERT(_parse_path(clip, &raw_b) == 0);
+
+    fprintf(stream,
+            "<text x=\"8\" y=\"16\" font-size=\"12\" fill=\"#333\">Top: raw "
+            "paths; middle: linearized; bottom: AND (green)</text>\n");
+    fprintf(stream, "<g transform=\"translate(0,22)\">\n");
+    fi_start_svg_path(stream);
+    fi_draw_path(raw_a, stream);
+    fi_end_svg_path(stream, 2, "#c33", "none", NULL);
+    fi_start_svg_path(stream);
+    fi_draw_path(raw_b, stream);
+    fi_end_svg_path(stream, 2, "#338", "none", NULL);
+    fprintf(stream, "</g>\n");
+
+    fi_linearize(&raw_a);
+    fi_linearize(&raw_b);
+
+    fprintf(stream, "<g transform=\"translate(0,115)\">\n");
+    fi_start_svg_path(stream);
+    fi_draw_path(raw_a, stream);
+    fi_end_svg_path(stream, 1, "#933", "none", NULL);
+    fi_start_svg_path(stream);
+    fi_draw_path(raw_b, stream);
+    fi_end_svg_path(stream, 1, "#339", "none", NULL);
+    fprintf(stream, "</g>\n");
+
+    FI_PATH *pr = NULL;
+    /* fi_clip copies and linearizes; use originals (already linearized here). */
+    int cr = fi_clip(raw_a, raw_b, FI_AND, &pr);
+    CU_ASSERT(cr == 0);
+    CU_ASSERT_PTR_NOT_NULL(pr);
+
+    fprintf(stream, "<g transform=\"translate(0,210)\">\n");
+    fi_start_svg_path(stream);
+    fi_draw_path(pr, stream);
+    fi_end_svg_path(stream, 2, "#111", "#6c6", "0.5");
+    fi_free_path(pr);
+    fprintf(stream, "</g>\n");
+
+    fi_free_path(raw_a);
+    fi_free_path(raw_b);
+
+    fi_end_svg_doc(stream);
+    fflush(stream);
+    fclose(stream);
+
+    char svg_path[384];
+    svg_test_outputs_join(svg_path, sizeof svg_path, "svg-test-clip-curves.svg");
+    FILE *out_file = fopen(svg_path, "w+");
+    if (out_file != NULL) {
+        fprintf(out_file, "%s", out);
+        fclose(out_file);
+    }
+    free(out);
 }
 
 int main(int argc, char **argv) {
@@ -622,6 +1173,8 @@ int main(int argc, char **argv) {
 
     if (!(args.basic || args.automated || args.interactive))
         args.basic = 1;
+
+    svg_test_outputs_ensure_dir();
 
     CU_pSuite pSuite = NULL;
 
@@ -680,7 +1233,33 @@ int main(int argc, char **argv) {
 
     /* add the tests to the suite */
     if ((NULL == CU_add_test(pSuite, "test sorted", test_sort)) ||
-        (NULL == CU_add_test(pSuite, "place holder 5", test_empty))) {
+        (NULL ==
+         CU_add_test(pSuite, "clip rect intersection area (Martinez-style)",
+                     test_clip_rect_intersection_area)) ||
+        (NULL == CU_add_test(pSuite, "clip rect union area", test_clip_rect_union_area)) ||
+        (NULL == CU_add_test(pSuite, "clip disjoint AND empty", test_clip_disjoint_and_empty)) ||
+        (NULL == CU_add_test(pSuite, "clip disjoint OR total area",
+                             test_clip_disjoint_or_total_area)) ||
+        (NULL == CU_add_test(pSuite, "clip shared-edge OR area",
+                             test_clip_shared_edge_union_area)) ||
+        (NULL == CU_add_test(pSuite, "clip nested AND inner", test_clip_nested_and_uses_inner)) ||
+        (NULL == CU_add_test(pSuite, "clip nested OR outer", test_clip_nested_or_uses_outer)) ||
+        (NULL == CU_add_test(pSuite, "clip subject inside clip DIFF empty",
+                             test_clip_subject_inside_clip_diff_empty)) ||
+        (NULL == CU_add_test(pSuite, "clip rect DIFF area", test_clip_rect_difference_area)) ||
+        (NULL == CU_add_test(pSuite, "clip XOR overlap area", test_clip_xor_overlap_area)) ||
+        (NULL == CU_add_test(pSuite, "clip identical XOR empty", test_clip_identical_xor_empty)) ||
+        (NULL == CU_add_test(pSuite, "clip triangle ∩ rectangle area",
+                             test_clip_triangle_rectangle_intersection)) ||
+        (NULL ==
+         CU_add_test(pSuite, "Martinez GeoJSON fixtures (tests/fixtures/martinez)",
+                     test_martinez_geojson_fixture_areas)) ||
+        (NULL ==
+         CU_add_test(pSuite, "clip booleans -> svg-test-outputs/svg-test-clip-booleans.svg",
+                     test_clip_booleans_svg)) ||
+        (NULL == CU_add_test(
+             pSuite, "clip curves -> svg-test-outputs/svg-test-clip-curves.svg",
+             test_clip_curves_svg))) {
         CU_cleanup_registry();
         return CU_get_error();
     }

@@ -126,7 +126,8 @@ void fi_arc_to_lines(FI_POINT_D ref, FI_POINT_D *in, FI_SEG_FLAG flag,
     double angle = 0;
     double cos_phi = cos(param.phi * D2R);
     double sin_phi = sin(param.phi * D2R);
-    for (int i = 0; i <= ARC_RES; i++) {
+    /* i=0 duplicates ref (arc start); skip to avoid zero-length segments. */
+    for (int i = 1; i <= ARC_RES; i++) {
         fi_append_new_seg(out, FI_SEG_LINE);
         angle = param.angle_s * D2R +
                 (double)i / (double)ARC_RES * param.angle_d * D2R;
@@ -148,7 +149,7 @@ void fi_cub_bezier_to_lines(FI_POINT_D ref, FI_POINT_D *in, FI_PATH **out) {
     FI_POINT_D P2 = in[1];
     FI_POINT_D P3 = in[2];
 
-    for (int i = 0; i <= BEZIER_RES; i++) {
+    for (int i = 1; i <= BEZIER_RES; i++) {
         fi_append_new_seg(out, FI_SEG_LINE);
         double t = (double)i / BEZIER_RES;
         (*out)->meta->last->section.points[0].x =
@@ -165,7 +166,7 @@ void fi_qua_bezier_to_lines(FI_POINT_D ref, FI_POINT_D *in, FI_PATH **out) {
     FI_POINT_D P1 = in[0];
     FI_POINT_D P2 = in[1];
 
-    for (int i = 0; i <= BEZIER_RES; i++) {
+    for (int i = 1; i <= BEZIER_RES; i++) {
         fi_append_new_seg(out, FI_SEG_LINE);
         double t = (double)i / BEZIER_RES;
         (*out)->meta->last->section.points[0].x =
