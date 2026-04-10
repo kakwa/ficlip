@@ -524,7 +524,7 @@ void test_copy() {
     fflush(stream);
     fclose(stream);
 
-    CU_ASSERT_STRING_EQUAL(out, in);
+    CU_ASSERT_STRING_EQUAL(sout, sin);
 
     free(sout);
     fi_free_path(out);
@@ -612,8 +612,152 @@ void test_parse_fail_to_long() {
     fi_free_path(path);
 }
 
-void test_empty() {
-    return;
+/* Overlapping axis-aligned squares: subject bottom-left, clip top-right. */
+static void test_clip_booleans_svg(void) {
+    const char *subj =
+        "M 20 20 L 140 20 L 140 140 L 20 140 Z";
+    const char *clip =
+        "M 80 80 L 200 80 L 200 200 L 80 200 Z";
+
+    FILE *stream;
+    char *out;
+    size_t len;
+    stream = open_memstream(&out, &len);
+    if (stream == NULL) {
+        printf("Failed to allocate output stream\n");
+        return;
+    }
+
+    /* 2x2 panels: AND | OR / DIFF | XOR */
+    fi_start_svg_doc(stream, 420, 400);
+    fprintf(stream,
+            "<text x=\"8\" y=\"18\" font-size=\"13\" fill=\"#333\">fi_clip "
+            "boolean ops (red=subject, blue=clip, green=result)</text>\n");
+
+    struct {
+        const char *label;
+        FI_OPS op;
+        double tx, ty;
+    } panels[] = {{"AND", FI_AND, 10, 35}, {"OR", FI_OR, 220, 35},
+ {"DIFF", FI_DIFF, 10, 220}, {"XOR", FI_XOR, 220, 220}};
+
+    for (size_t i = 0; i < sizeof(panels) / sizeof(panels[0]); i++) {
+        FI_PATH *pa = NULL, *pb = NULL, *pr = NULL;
+        CU_ASSERT(_parse_path(subj, &pa) == 0);
+        CU_ASSERT(_parse_path(clip, &pb) == 0);
+        int cr = fi_clip(pa, pb, panels[i].op, &pr);
+        CU_ASSERT(cr == 0);
+        CU_ASSERT_PTR_NOT_NULL(pr);
+
+        fprintf(stream, "<g transform=\"translate(%g,%g)\">\n", panels[i].tx,
+                panels[i].ty);
+        fprintf(stream,
+                "<text x=\"0\" y=\"0\" font-size=\"12\" "
+                "fill=\"#222\">%s</text>\n",
+                panels[i].label);
+
+        fi_start_svg_path(stream);
+        fi_draw_path(pa, stream);
+        fi_end_svg_path(stream, 1.5, "#c33", "none", NULL);
+
+        fi_start_svg_path(stream);
+        fi_draw_path(pb, stream);
+        fi_end_svg_path(stream, 1.5, "#338", "none", NULL);
+
+        if (pr != NULL) {
+            fi_start_svg_path(stream);
+            fi_draw_path(pr, stream);
+            fi_end_svg_path(stream, 2, "#111", "#6c6", "0.45");
+            fi_free_path(pr);
+        }
+
+        fprintf(stream, "</g>\n");
+        fi_free_path(pa);
+        fi_free_path(pb);
+    }
+
+    fi_end_svg_doc(stream);
+    fflush(stream);
+    fclose(stream);
+
+    FILE *out_file = fopen("svg-test-clip-booleans.svg", "w+");
+    if (out_file != NULL) {
+        fprintf(out_file, "%s", out);
+        fclose(out_file);
+    }
+    free(out);
+}
+
+/* Quadratic closed path clipped by a rectangle (fi_clip linearizes internally). */
+static void test_clip_curves_svg(void) {
+    const char *subj = "M 30 40 Q 120 5 210 40 L 180 130 L 60 130 Z";
+    const char *clip = "M 100 20 L 220 20 L 220 160 L 100 160 Z";
+
+    FILE *stream;
+    char *out;
+    size_t len;
+    stream = open_memstream(&out, &len);
+    if (stream == NULL) {
+        printf("Failed to allocate output stream\n");
+        return;
+    }
+
+    fi_start_svg_doc(stream, 260, 320);
+
+    FI_PATH *raw_a = NULL, *raw_b = NULL;
+    CU_ASSERT(_parse_path(subj, &raw_a) == 0);
+    CU_ASSERT(_parse_path(clip, &raw_b) == 0);
+
+    fprintf(stream,
+            "<text x=\"8\" y=\"16\" font-size=\"12\" fill=\"#333\">Top: raw "
+            "paths; middle: linearized; bottom: AND (green)</text>\n");
+    fprintf(stream, "<g transform=\"translate(0,22)\">\n");
+    fi_start_svg_path(stream);
+    fi_draw_path(raw_a, stream);
+    fi_end_svg_path(stream, 2, "#c33", "none", NULL);
+    fi_start_svg_path(stream);
+    fi_draw_path(raw_b, stream);
+    fi_end_svg_path(stream, 2, "#338", "none", NULL);
+    fprintf(stream, "</g>\n");
+
+    fi_linearize(&raw_a);
+    fi_linearize(&raw_b);
+
+    fprintf(stream, "<g transform=\"translate(0,115)\">\n");
+    fi_start_svg_path(stream);
+    fi_draw_path(raw_a, stream);
+    fi_end_svg_path(stream, 1, "#933", "none", NULL);
+    fi_start_svg_path(stream);
+    fi_draw_path(raw_b, stream);
+    fi_end_svg_path(stream, 1, "#339", "none", NULL);
+    fprintf(stream, "</g>\n");
+
+    FI_PATH *pr = NULL;
+    /* fi_clip copies and linearizes; use originals (already linearized here). */
+    int cr = fi_clip(raw_a, raw_b, FI_AND, &pr);
+    CU_ASSERT(cr == 0);
+    CU_ASSERT_PTR_NOT_NULL(pr);
+
+    fprintf(stream, "<g transform=\"translate(0,210)\">\n");
+    fi_start_svg_path(stream);
+    fi_draw_path(pr, stream);
+    fi_end_svg_path(stream, 2, "#111", "#6c6", "0.5");
+    fi_free_path(pr);
+    fprintf(stream, "</g>\n");
+
+    fi_free_path(raw_a);
+    fi_free_path(raw_b);
+
+    fi_end_svg_doc(stream);
+    fflush(stream);
+    fclose(stream);
+
+    FILE *out_file = fopen("svg-test-clip-curves.svg", "w+");
+    if (out_file != NULL) {
+        fprintf(out_file, "%s", out);
+        fclose(out_file);
+    }
+    free(out);
 }
 
 int main(int argc, char **argv) {
@@ -680,7 +824,10 @@ int main(int argc, char **argv) {
 
     /* add the tests to the suite */
     if ((NULL == CU_add_test(pSuite, "test sorted", test_sort)) ||
-        (NULL == CU_add_test(pSuite, "place holder 5", test_empty))) {
+        (NULL == CU_add_test(pSuite, "clip booleans -> svg-test-clip-booleans.svg",
+                             test_clip_booleans_svg)) ||
+        (NULL == CU_add_test(pSuite, "clip curves -> svg-test-clip-curves.svg",
+                             test_clip_curves_svg))) {
         CU_cleanup_registry();
         return CU_get_error();
     }

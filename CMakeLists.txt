@@ -41,8 +41,13 @@ if(INDEX)
 endif(INDEX)
 
 if (CMAKE_BUILD_TYPE STREQUAL "Debug")
-  set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -O0 -g")
-  set(CMAKE_BUILD_TYPE Debug)
+  set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -O0 -g3 -ggdb")
+endif()
+
+option(FICLIP_ASAN "Build with AddressSanitizer (Debug-friendly)" OFF)
+if(FICLIP_ASAN)
+  set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -fsanitize=address -fno-omit-frame-pointer")
+  set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -fsanitize=address")
 endif()
 
 if(STATIC)
@@ -106,6 +111,10 @@ if(BUILD_TESTS)
     ficlip
     ${CUNIT_LIBRARY}
   )
+  if(CMAKE_BUILD_TYPE STREQUAL "Debug")
+    target_compile_options(ficlip-test PRIVATE -O0 -g3 -ggdb)
+    target_compile_options(ficlip PRIVATE -O0 -g3 -ggdb)
+  endif()
 endif(BUILD_TESTS)
 
 set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -std=c++11 -Wall")
