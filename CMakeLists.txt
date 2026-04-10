@@ -105,7 +105,8 @@ if(COVERAGE)
 endif(COVERAGE)
 
 if(BUILD_TESTS)
-  add_executable(ficlip-test tests/ficlip-test.c)
+  add_executable(ficlip-test tests/ficlip-test.c tests/martinez_generated.c)
+  target_include_directories(ficlip-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
 
   target_link_libraries(ficlip-test
     ficlip

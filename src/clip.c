@@ -271,10 +271,11 @@ static void gh_classify(GHVert *poly, const FI_POINT_D *other_ring, int on,
             bool in2 = gh_point_in_ring(&m2, other_ring, on);
             bool enters = !in1 && in2;
             bool exits = in1 && !in2;
+            /* Intersection traces "exit" transitions; union traces "enter" (Greiner–Hormann). */
             if (op == GH_AND) {
-                v->entry = enters;
-            } else if (op == GH_OR) {
                 v->entry = exits;
+            } else if (op == GH_OR) {
+                v->entry = enters;
             } else { /* GH_DIFF: subject exits clip; clip enters subject */
                 v->entry = is_subject ? exits : enters;
             }
